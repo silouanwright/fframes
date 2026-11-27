@@ -56,6 +56,7 @@ members = [
     "examples/lottie",
     "examples/svg-in-3d",
     "examples/anamorphic-video",
+    "examples/layout",
 ]
 
 [workspace.lints.rust]
