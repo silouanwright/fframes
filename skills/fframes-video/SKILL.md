@@ -262,7 +262,7 @@ times with commas.
 | `svg TIME` | read a frame's final SVG as text (positions, text, colors) |
 | `preview [TIME] [--paused] [--mute]` | real-time window with sound, for the user |
 | `render [RANGE] [-o out.mp4] [--draft]` | encode the video or a part of it (audio cut to match) |
-| `audio analyze [RANGE] [--waveform w.png]` | loudness (LUFS), true peak, clipping, silence, per scene |
+| `audio analyze [RANGE] [--waveform w.png] [--words words.json]` | loudness (LUFS), true peak, clipping, silence, per scene, steady sounds cut without a fade; with word times, speech less than 12 dB above the sound under it |
 | `audio at TIMES` | which sounds play at a moment, where in their file and how loud |
 | `audio render [RANGE] -o a.wav` | the mix as a WAV file |
 

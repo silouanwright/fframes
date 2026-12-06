@@ -322,12 +322,18 @@ pub enum AudioCommand {
         #[arg(long)]
         float: bool,
     },
-    /// Loudness (LUFS), true peak, clipping, silence and loudness per scene.
+    /// Loudness (LUFS), true peak, clipping, silence, loudness per scene, and steady sounds
+    /// that stop without fading out.
     Analyze {
         range: Option<String>,
         /// Also draw the waveform with loudness, scenes and cues to a PNG.
         #[arg(long)]
         waveform: Option<PathBuf>,
+        /// Spoken words' times as JSON (`[{"start": 0.84, "end": 1.08}, ...]`, or an object
+        /// with such a `words` list), in seconds of the video: also reports speech that stands
+        /// less than 12 dB above the sound in the pauses around it.
+        #[arg(long)]
+        words: Option<PathBuf>,
     },
     /// Which tracks play at the given times, where in the file and how loud.
     At {
@@ -1575,7 +1581,12 @@ fn audio<'a, 'm: 'a, V: Video>(
                 },
             );
         }
-        AudioCommand::Analyze { range, waveform } => {
+        AudioCommand::Analyze {
+            range,
+            waveform,
+            words,
+        } => {
+            let words = words.as_deref().map(read_word_times).transpose()?;
             let frames = resolve(&range)?;
             let (mut mixer, samples) = mixer_for(previewer, frames.clone());
             let (left, right) = mixer.render_all();
@@ -1597,6 +1608,18 @@ fn audio<'a, 'm: 'a, V: Video>(
                 .collect();
             let mut report = crate::analyze_audio(&left, &right, sample_rate, &sections);
             let offset = samples.start as f64 / sample_rate as f64;
+            if let Some(words) = &words {
+                let words: Vec<std::ops::Range<f64>> = words
+                    .iter()
+                    .map(|w| w.start - offset..w.end - offset)
+                    .collect();
+                report.buried_voice = crate::buried_voice(&left, &right, sample_rate, &words);
+                report.buried_voice.iter_mut().for_each(|b| {
+                    b.start_seconds += offset;
+                    b.end_seconds += offset;
+                });
+            }
+            report.abrupt_stops.iter_mut().for_each(|s| s.seconds += offset);
             report.sections.iter_mut().for_each(|s| {
                 s.start_seconds += offset;
                 s.end_seconds += offset;
@@ -1682,6 +1705,26 @@ fn audio<'a, 'm: 'a, V: Video>(
     Ok(ExitCode::SUCCESS)
 }
 
+/// The spoken words' times of `audio analyze --words`.
+fn read_word_times(path: &Path) -> CliResult<Vec<std::ops::Range<f64>>> {
+    #[derive(serde::Deserialize)]
+    struct Word {
+        start: f64,
+        end: f64,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Words {
+        List(Vec<Word>),
+        Object { words: Vec<Word> },
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let words = match serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))? {
+        Words::List(words) | Words::Object { words } => words,
+    };
+    Ok(words.into_iter().map(|w| w.start..w.end).collect())
+}
+
 fn audio_report_text(
     report: &crate::AudioReport,
     waveform: Option<&Path>,
@@ -1704,6 +1747,28 @@ fn audio_report_text(
     );
     for range in &report.silent_ranges {
         let _ = write!(text, "\nsilent {:.2}s..{:.2}s", range[0], range[1]);
+    }
+    for stop in &report.abrupt_stops {
+        let _ = write!(
+            text,
+            "\nwarning: abrupt stop at {:.2}s: a steady sound at {:.1} LUFS {} within {:.0} ms \
+             instead of fading out (a cut without a crossfade?)",
+            stop.seconds,
+            stop.level_lufs,
+            stop.drop_db.map_or("falls to silence".to_owned(), |d| format!("falls by {d:.0} dB")),
+            crate::STOP_WINDOW_SECONDS * 2000.
+        );
+    }
+    for buried in &report.buried_voice {
+        let _ = write!(
+            text,
+            "\nwarning: voice {:.2}s..{:.2}s is only {:.1} dB above the sound in the pauses \
+             around it (aim for {:.0} dB or more)",
+            buried.start_seconds,
+            buried.end_seconds,
+            buried.voice_over_bed_db,
+            crate::MIN_VOICE_OVER_BED_DB
+        );
     }
     for section in &report.sections {
         let _ = write!(

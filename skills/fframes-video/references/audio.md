@@ -72,6 +72,11 @@ Targets for the report:
 - `silent_ranges` only where silence is intended (an unexpected one means a track ends early
   or a file is missing: check `missing_files` and `timeline`).
 - Per scene: scenes with voice should be within ~2 LU of each other.
+- `abrupt_stops` empty: each is a steady sound (music bed, room tone) that stops within 10 ms
+  instead of fading out. Give the track a fade-out or crossfade at that time.
+- With `--words words.json` (the spoken words' `start`/`end` in seconds, as a list or under a
+  `words` key), `buried_voice` empty: each is a phrase whose words stand less than 12 dB above
+  the sound in the pauses around it. Lower or duck the music under the voice there.
 
 The waveform image shows cue ticks (yellow) under the scene lines (purple): each sound should
 sit where its visual event is. For a precise check use `audio at` on the event time and a

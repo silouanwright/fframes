@@ -1,5 +1,6 @@
-//! Measuring a mix: loudness (ITU-R BS.1770 / EBU R128), true peak, clipping and silence.
-//! Use them to check a render's sound without listening to it.
+//! Measuring a mix: loudness (ITU-R BS.1770 / EBU R128), true peak, clipping and silence,
+//! steady sounds that stop without a fade, and speech that sits too close to the sound under
+//! it. Use them to check a render's sound without listening to it.
 //!
 //! K-weighting follows libebur128's analog-prototype formulas (exact at 48 kHz, valid for any
 //! rate), gating follows BS.1770 (-70 LUFS absolute, -10 LU relative, 400 ms blocks with 75%
@@ -296,6 +297,181 @@ pub struct SectionLoudness {
     pub true_peak_dbtp: Option<f64>,
 }
 
+/// A steady sound (room tone, a music bed) that stops in one step instead of fading out,
+/// usually a cut without a crossfade.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct AbruptStop {
+    pub seconds: f64,
+    /// Loudness of the sound in the second before it stops, in LUFS.
+    pub level_lufs: f64,
+    /// How far the level falls within [`STOP_WINDOW_SECONDS`], in dB; `null` when it falls to
+    /// digital silence.
+    pub drop_db: Option<f64>,
+}
+
+/// A stretch of speech that stands less than [`MIN_VOICE_OVER_BED_DB`] above the sound in the
+/// pauses around it (music, room tone, noise).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BuriedVoice {
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    /// Loudness of the words minus the loudness of the pauses around them, in dB.
+    pub voice_over_bed_db: f64,
+}
+
+/// Length of the windows the stop and voice checks measure, in seconds.
+pub const STOP_WINDOW_SECONDS: f64 = 0.005;
+/// Fall in level that counts as a stop.
+const STOP_DROP_DB: f64 = 20.;
+/// A sound that stops was there all along: no 100 ms of the second before it is more than
+/// this far under its last 100 ms.
+const STEADY_DB: f64 = 6.;
+/// A steady sound has no gaps: no more than a tenth of its windows this far under its level.
+/// Speech has them between syllables and words, so the end of a sentence is not a stop.
+const GAP_DB: f64 = 15.;
+/// Quietest sound whose stop is worth reporting.
+const STOP_FLOOR_LUFS: f64 = -50.;
+/// Speech should stand at least this far above the sound under it.
+pub const MIN_VOICE_OVER_BED_DB: f64 = 12.;
+
+/// K-weighted loudness of the mix in windows of [`STOP_WINDOW_SECONDS`].
+fn window_levels(left: &[f32], right: &[f32], sample_rate: usize) -> Vec<f64> {
+    let window = ((sample_rate as f64 * STOP_WINDOW_SECONDS) as usize).max(1);
+    let mut energy = vec![0.; left.len() / window];
+    for channel in [left, right] {
+        let [mut shelf, mut high_pass] = k_weighting(sample_rate as f64);
+        for (i, sample) in channel.iter().enumerate().take(energy.len() * window) {
+            let y = high_pass.process(shelf.process(f64::from(*sample)));
+            energy[i / window] += y * y;
+        }
+    }
+    energy
+        .into_iter()
+        .map(|e| energy_to_lufs(e / window as f64))
+        .collect()
+}
+
+/// Mean of levels in dB, as the level of their summed energy.
+fn energy_mean(levels: &[f64]) -> f64 {
+    if levels.is_empty() {
+        return f64::NEG_INFINITY;
+    }
+    let energy: f64 = levels.iter().map(|l| 10f64.powf(l / 10.)).sum::<f64>() / levels.len() as f64;
+    if energy > 0. {
+        10. * energy.log10()
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+/// Finds steady sounds that fall by [`STOP_DROP_DB`] within one window and stay down.
+pub fn abrupt_stops(left: &[f32], right: &[f32], sample_rate: usize) -> Vec<AbruptStop> {
+    let levels = window_levels(left, right, sample_rate);
+    let per_second = (1. / STOP_WINDOW_SECONDS).round() as usize;
+    let per_block = per_second / 10;
+    let after = per_second * 3 / 10;
+    let mut stops = Vec::new();
+    let mut t = per_second + 1;
+    while t + after < levels.len() {
+        let before = &levels[t - 1 - per_second..t - 1];
+        let level = energy_mean(&levels[t - per_block..t]);
+        let quiet_after = levels[t + 1..t + 1 + after]
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, &l| m.max(l));
+        let candidate = level >= STOP_FLOOR_LUFS
+            && levels[t - 1] >= level - 3.
+            && quiet_after <= level - STOP_DROP_DB;
+        if candidate {
+            let quietest = before
+                .chunks(per_block)
+                .map(energy_mean)
+                .fold(f64::INFINITY, f64::min);
+            let gaps = before.iter().filter(|&&l| l < level - GAP_DB).count();
+            if quietest >= level - STEADY_DB && gaps * 10 <= before.len() {
+                stops.push(AbruptStop {
+                    seconds: ((t as f64 * STOP_WINDOW_SECONDS) * 100.).round() / 100.,
+                    level_lufs: (level * 10.).round() / 10.,
+                    drop_db: quiet_after
+                        .is_finite()
+                        .then(|| ((level - quiet_after) * 10.).round() / 10.),
+                });
+                t += per_second;
+                continue;
+            }
+        }
+        t += 1;
+    }
+    stops
+}
+
+/// Compares speech with the pauses around it. `words` are the spoken words' times in seconds
+/// from the start of the samples. Words closer than 0.6 s form a phrase, at most 6 s long; a
+/// phrase is measured against the pauses of at least 0.2 s within 3 s of it.
+pub fn buried_voice(
+    left: &[f32],
+    right: &[f32],
+    sample_rate: usize,
+    words: &[Range<f64>],
+) -> Vec<BuriedVoice> {
+    let levels = window_levels(left, right, sample_rate);
+    let index = |seconds: f64| ((seconds / STOP_WINDOW_SECONDS).max(0.) as usize).min(levels.len());
+    let mut words: Vec<Range<f64>> = words.iter().filter(|w| w.end > w.start).cloned().collect();
+    words.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+    let mut pauses: Vec<Range<f64>> = Vec::new();
+    for pair in words.windows(2) {
+        // Leave out the edges of a pause: timings are approximate and words ring on.
+        if pair[1].start - pair[0].end >= 0.2 - 1e-9 {
+            pauses.push(pair[0].end + 0.06..pair[1].start - 0.06);
+        }
+    }
+
+    let mut phrases: Vec<Vec<Range<f64>>> = Vec::new();
+    for word in words {
+        match phrases.last_mut() {
+            Some(phrase)
+                if word.start - phrase[phrase.len() - 1].end < 0.6
+                    && word.end - phrase[0].start <= 6. =>
+            {
+                phrase.push(word)
+            }
+            _ => phrases.push(vec![word]),
+        }
+    }
+
+    let mut found = Vec::new();
+    for phrase in phrases {
+        let (start, end) = (phrase[0].start, phrase[phrase.len() - 1].end);
+        let mut spoken: Vec<f64> = phrase
+            .iter()
+            .flat_map(|w| levels[index(w.start)..index(w.end)].iter().copied())
+            .filter(|l| l.is_finite())
+            .collect();
+        let around: Vec<f64> = pauses
+            .iter()
+            .filter(|p| p.end > start - 3. && p.start < end + 3.)
+            .flat_map(|p| levels[index(p.start)..index(p.end)].iter().copied())
+            .collect();
+        if spoken.len() < 20 || around.len() < 16 {
+            continue;
+        }
+        // The voice is its louder windows (syllables, not the gaps inside words); the bed is
+        // the energy mean of the pauses.
+        spoken.sort_by(f64::total_cmp);
+        let voice = energy_mean(&spoken[spoken.len() / 2..]);
+        let bed = energy_mean(&around);
+        let difference = voice - bed;
+        if difference < MIN_VOICE_OVER_BED_DB {
+            found.push(BuriedVoice {
+                start_seconds: (start * 100.).round() / 100.,
+                end_seconds: (end * 100.).round() / 100.,
+                voice_over_bed_db: (difference * 10.).round() / 10.,
+            });
+        }
+    }
+    found
+}
+
 /// Everything `fframes audio analyze` reports.
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioReport {
@@ -313,6 +489,10 @@ pub struct AudioReport {
     pub silent_ranges: Vec<[f64; 2]>,
     /// Loudness per scene or other named part.
     pub sections: Vec<SectionLoudness>,
+    /// Steady sounds that stop without a fade.
+    pub abrupt_stops: Vec<AbruptStop>,
+    /// Speech too close to the sound under it; empty unless word times were given.
+    pub buried_voice: Vec<BuriedVoice>,
 }
 
 /// Analyzes a stereo mix. `sections` are named sample ranges (usually the scenes).
@@ -360,6 +540,8 @@ pub fn analyze_audio(
                 true_peak_dbtp: finite(to_db(peak_of(range.clone()))),
             })
             .collect(),
+        abrupt_stops: abrupt_stops(left, right, sample_rate),
+        buried_voice: Vec::new(),
     }
 }
 
@@ -487,6 +669,125 @@ mod tests {
         assert!(report.silent_ranges[0][0] < 0.1 && report.silent_ranges[0][1] > 2.9);
         assert_eq!(report.sections[0].integrated_lufs, None);
         assert!(report.sections[1].integrated_lufs.is_some());
+    }
+
+    /// White noise from a fixed seed, like a music bed or room tone.
+    fn noise(amplitude: f32, seconds: f64, rate: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed.max(1);
+        (0..(seconds * rate as f64) as usize)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                amplitude * (state as f32 / u32::MAX as f32 * 2. - 1.)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hard_cut_bed_is_an_abrupt_stop_and_a_fade_is_not() {
+        let rate = 48000;
+        let mut cut = noise(0.2, 2.5, rate, 7);
+        cut.extend(vec![0.; rate * 2]);
+        let stops = abrupt_stops(&cut, &cut, rate);
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert!((stops[0].seconds - 2.5).abs() <= 0.01, "{stops:?}");
+
+        let mut faded = noise(0.2, 3., rate, 7);
+        let fade = rate / 2;
+        let n = faded.len();
+        for (i, s) in faded[n - fade..].iter_mut().enumerate() {
+            *s *= 1. - i as f32 / fade as f32;
+        }
+        faded.extend(vec![0.; rate * 2]);
+        assert_eq!(abrupt_stops(&faded, &faded, rate), Vec::new());
+    }
+
+    #[test]
+    fn speech_ending_is_not_an_abrupt_stop() {
+        // Syllables: 120 ms bursts with 80 ms gaps, then silence.
+        let rate = 48000;
+        let mut speech = Vec::new();
+        for i in 0..15 {
+            speech.extend(noise(0.3, 0.12, rate, 11 + i));
+            speech.extend(vec![0.; rate * 8 / 100]);
+        }
+        speech.extend(vec![0.; rate * 2]);
+        assert_eq!(abrupt_stops(&speech, &speech, rate), Vec::new());
+    }
+
+    /// Speech-like bursts at `words` over a bed of `bed` amplitude, 10 s long.
+    fn mix(words: &[Range<f64>], voice: f32, bed: f32, rate: usize) -> Vec<f32> {
+        let mut out = noise(bed, 10., rate, 3);
+        let mut syllable = 0;
+        for w in words {
+            let (a, b) = ((w.start * rate as f64) as usize, (w.end * rate as f64) as usize);
+            let burst = noise(voice, (b - a) as f64 / rate as f64, rate, 100 + syllable);
+            syllable += 1;
+            for (o, s) in out[a..b].iter_mut().zip(burst) {
+                *o += s;
+            }
+        }
+        out
+    }
+
+    fn words() -> Vec<Range<f64>> {
+        (0..12)
+            .map(|i| {
+                let start = 1. + i as f64 * 0.55;
+                start..start + 0.35
+            })
+            .collect()
+    }
+
+    #[test]
+    fn loud_bed_under_speech_is_reported_with_times() {
+        let rate = 48000;
+        let words = words();
+        // The bed 6 dB under the voice.
+        let loud = mix(&words, 0.2, 0.1, rate);
+        let found = buried_voice(&loud, &loud, rate, &words);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].start_seconds, 1.);
+        assert!(found[0].voice_over_bed_db < 12., "{found:?}");
+
+        // The bed 26 dB under the voice.
+        let quiet = mix(&words, 0.2, 0.01, rate);
+        assert_eq!(buried_voice(&quiet, &quiet, rate, &words), Vec::new());
+    }
+
+    #[test]
+    fn test_mix_with_both_problems_reports_both() {
+        let rate = 48000;
+        let words = words();
+        let mut track = mix(&words, 0.2, 0.1, rate);
+        // The bed is cut at 9 s without a fade.
+        let cut = rate * 9;
+        track[cut..].iter_mut().for_each(|s| *s = 0.);
+        track.extend(vec![0.; rate]);
+        let mut report = analyze_audio(&track, &track, rate, &[]);
+        report.buried_voice = buried_voice(&track, &track, rate, &words);
+        assert_eq!(report.abrupt_stops.len(), 1, "{:?}", report.abrupt_stops);
+        assert!((report.abrupt_stops[0].seconds - 9.).abs() <= 0.01);
+        assert!(!report.buried_voice.is_empty());
+    }
+
+    #[test]
+    fn bed_cut_in_a_pause_just_after_speech_is_an_abrupt_stop() {
+        let rate = 48000;
+        let words: Vec<Range<f64>> = (0..16)
+            .map(|i| {
+                let start = 1. + i as f64 * 0.55;
+                start..start + 0.35
+            })
+            .collect();
+        let mut track = mix(&words, 0.2, 0.05, rate);
+        let cut = rate * 985 / 100;
+        track[cut..].iter_mut().for_each(|s| *s = 0.);
+        track.extend(vec![0.; rate]);
+        let stops = abrupt_stops(&track, &track, rate);
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert!((stops[0].seconds - 9.85).abs() <= 0.01);
     }
 
     #[test]
