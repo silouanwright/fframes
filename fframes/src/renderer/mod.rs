@@ -45,6 +45,7 @@ mod preview;
 pub use preview::*;
 
 pub mod continuity;
+pub mod contrast;
 #[cfg(feature = "cpu_renderer")]
 pub mod element_labels;
 #[cfg(feature = "cpu_renderer")]

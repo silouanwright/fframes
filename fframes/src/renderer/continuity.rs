@@ -7,6 +7,10 @@
 //! A single frame that differs from the frames on both sides (a flash) is reported too. Motion
 //! changes the same area in consecutive frames and is therefore not reported; neither are cuts
 //! that change most of the picture at once.
+//!
+//! The same comparisons find freezes: stretches in which the picture does not change at all
+//! apart from text, such as a clip that ran out and holds its last frame while captions keep
+//! animating. The caller marks where text is (see [`PopDetector::ignore`]).
 use super::RgbaFrame;
 use serde::Serialize;
 
@@ -18,6 +22,12 @@ const SUDDEN: f32 = 20.;
 const STILL: f32 = 3.;
 /// Share of the picture above which a change is a cut, not a pop.
 const CUT: f32 = 0.3;
+/// Mean difference per channel below which a block has not changed at all. Decoded footage
+/// that stands still differs by a little noise; a held frame does not differ.
+const FROZEN: f32 = 1.;
+/// Share of the picture outside text that must stand still for the picture to count as
+/// frozen. A talking head in a small part of a frame of static graphics still moves enough.
+const FROZEN_SHARE: f32 = 0.99;
 
 /// What changed abruptly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -43,6 +53,17 @@ pub struct Pop {
     pub height: u32,
     /// Largest mean difference per channel (0-255) of a block in the region.
     pub strength: f32,
+}
+
+/// A stretch in which most of the picture did not change.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Freeze {
+    /// The first frame (index in the sequence fed to [`PopDetector::push`]) of the stretch.
+    pub frame: usize,
+    /// Frames in the stretch, the first one included.
+    pub frames: usize,
+    /// Smallest share (0-1) of the picture outside text that stood still during the stretch.
+    pub still_share: f32,
 }
 
 /// Mean absolute difference per block between two frames of the same size.
@@ -82,6 +103,18 @@ pub struct PopDetector {
     differences: Vec<Vec<f32>>,
     pushed: usize,
     pops: Vec<Pop>,
+    /// Shortest freeze to report in frames, `None` to find no freezes.
+    freeze_frames: Option<usize>,
+    /// Per block, the first frame since which it has not changed.
+    still_since: Vec<usize>,
+    /// Per block, whether the next frame has text over it, which freezes leave out.
+    ignored: Vec<bool>,
+    /// The blocks the previous frame had text over: where text shrinks or moves, the picture
+    /// changes where it was.
+    ignored_before: Vec<bool>,
+    /// The freeze being extended by the current frame, if any.
+    open_freeze: Option<Freeze>,
+    freezes: Vec<Freeze>,
 }
 
 impl PopDetector {
@@ -94,6 +127,36 @@ impl PopDetector {
             differences: Vec::new(),
             pushed: 0,
             pops: Vec::new(),
+            freeze_frames: None,
+            still_since: Vec::new(),
+            ignored: Vec::new(),
+            ignored_before: Vec::new(),
+            open_freeze: None,
+            freezes: Vec::new(),
+        }
+    }
+
+    /// Also finds freezes of at least `frames` frames, see [`Self::freezes`].
+    pub fn with_freezes(mut self, frames: usize) -> Self {
+        self.freeze_frames = Some(frames.max(2));
+        self.still_since = vec![0; self.columns * self.rows];
+        self
+    }
+
+    /// Leaves the rectangles `(x, y, width, height)` of the next pushed frame, in its pixels,
+    /// out of the freeze check: text such as captions, which keeps changing over a frozen
+    /// picture.
+    pub fn ignore(&mut self, rectangles: &[[f32; 4]]) {
+        self.ignored = vec![false; self.columns * self.rows];
+        for &[x, y, width, height] in rectangles {
+            let block = |v: f32, count: usize| ((v.max(0.) as u32 / BLOCK) as usize).min(count);
+            let (left, right) = (block(x, self.columns), block(x + width + BLOCK as f32 - 1., self.columns));
+            let (top, bottom) = (block(y, self.rows), block(y + height + BLOCK as f32 - 1., self.rows));
+            for row in top..bottom {
+                for column in left..right {
+                    self.ignored[row * self.columns + column] = true;
+                }
+            }
         }
     }
 
@@ -102,6 +165,7 @@ impl PopDetector {
         debug_assert_eq!((frame.width, frame.height), self.size);
         if let Some(previous) = self.frames.last() {
             let difference = block_differences(previous, &frame, self.columns, self.rows);
+            self.track_freeze(&difference, self.pushed);
             self.differences.push(difference);
         }
         self.frames.push(frame);
@@ -116,7 +180,63 @@ impl PopDetector {
 
     /// All pops found, in the order of their frames.
     pub fn finish(self) -> Vec<Pop> {
-        self.pops
+        self.finish_all().0
+    }
+
+    /// All pops and freezes found, each in the order of their frames.
+    pub fn finish_all(mut self) -> (Vec<Pop>, Vec<Freeze>) {
+        self.freezes.extend(self.open_freeze.take());
+        (self.pops, self.freezes)
+    }
+
+    /// `difference` compares frame `frame - 1` with `frame`. A freeze is reported once enough
+    /// of the picture has stood still for the shortest freeze; it starts where that part of
+    /// the picture last changed and lasts while it stays still.
+    fn track_freeze(&mut self, difference: &[f32], frame: usize) {
+        let Some(shortest) = self.freeze_frames else {
+            return;
+        };
+        let ignored = std::mem::take(&mut self.ignored);
+        let before = std::mem::replace(&mut self.ignored_before, ignored.clone());
+        let ignored = |block: usize| {
+            ignored.get(block).copied().unwrap_or(false) || before.get(block).copied().unwrap_or(false)
+        };
+        for (block, (since, &d)) in self.still_since.iter_mut().zip(difference).enumerate() {
+            if d >= FROZEN && !ignored(block) {
+                *since = frame;
+            }
+        }
+        let held = |since: usize| frame + 1 - since >= shortest;
+        let share = self.still_since.iter().filter(|&&since| held(since)).count() as f32
+            / self.still_since.len() as f32;
+        if share >= FROZEN_SHARE {
+            match &mut self.open_freeze {
+                Some(freeze) => {
+                    freeze.frames = frame + 1 - freeze.frame;
+                    freeze.still_share = freeze.still_share.min(share);
+                }
+                None => {
+                    // The block at the FROZEN_SHARE quantile tells when that much of the
+                    // picture last changed.
+                    let mut starts: Vec<usize> = self
+                        .still_since
+                        .iter()
+                        .copied()
+                        .filter(|&since| held(since))
+                        .collect();
+                    starts.sort_unstable();
+                    let quantile = (FROZEN_SHARE * self.still_since.len() as f32).ceil() as usize;
+                    let start = starts[quantile.saturating_sub(1).min(starts.len() - 1)];
+                    self.open_freeze = Some(Freeze {
+                        frame: start,
+                        frames: frame + 1 - start,
+                        still_share: share,
+                    });
+                }
+            }
+        } else if let Some(freeze) = self.open_freeze.take() {
+            self.freezes.push(freeze);
+        }
     }
 
     /// Largest value in the block's neighbourhood (itself and the eight blocks around it).
@@ -322,5 +442,114 @@ mod tests {
     #[test]
     fn still_video_has_no_pops() {
         assert_eq!(scan(vec![frame(None); 6]), Vec::new());
+    }
+
+    fn freezes(frames: Vec<RgbaFrame>, shortest: usize) -> Vec<Freeze> {
+        let mut detector = PopDetector::new(W, H).with_freezes(shortest);
+        for frame in frames {
+            detector.push(frame);
+        }
+        detector.finish_all().1
+    }
+
+    /// A frame of moving noise-like content: every block differs from the frame before.
+    fn moving(i: u32) -> RgbaFrame {
+        let mut pixels = vec![0u8; (W * H * 4) as usize];
+        for (p, px) in pixels.chunks_mut(4).enumerate() {
+            let v = ((p as u32 * 7 + i * 40) % 256) as u8;
+            px.copy_from_slice(&[v, v, v, 255]);
+        }
+        RgbaFrame {
+            width: W,
+            height: H,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn held_frame_between_moving_frames_is_a_freeze() {
+        let mut frames: Vec<RgbaFrame> = (0..5).map(moving).collect();
+        frames.extend(std::iter::repeat_n(moving(5), 10));
+        frames.extend((6..10).map(moving));
+        let found = freezes(frames, 8);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].frame, found[0].frames), (5, 10));
+        assert_eq!(found[0].still_share, 1.);
+    }
+
+    #[test]
+    fn freeze_with_text_changing_over_it_is_still_a_freeze() {
+        let mut detector = PopDetector::new(W, H).with_freezes(6);
+        let mut frames: Vec<RgbaFrame> = (0..3).map(moving).collect();
+        for i in 0..10 {
+            let mut held = moving(3);
+            // An 8x8 square in a corner keeps changing, like a caption over a held clip.
+            // It is 1/48 of the picture: too much to ignore unless it is marked as text.
+            for y in 0..8 {
+                for x in 0..8 {
+                    let p = ((y * W + x) * 4) as usize;
+                    held.pixels[p..p + 3].copy_from_slice(&[(i * 25) as u8; 3]);
+                }
+            }
+            frames.push(held);
+        }
+        frames.push(moving(20));
+        for frame in frames.clone() {
+            detector.push(frame);
+        }
+        assert_eq!(detector.finish_all().1, Vec::new(), "the square is more than 1%");
+
+        let mut detector = PopDetector::new(W, H).with_freezes(6);
+        for frame in frames {
+            detector.ignore(&[[0., 0., 8., 8.]]);
+            detector.push(frame);
+        }
+        let found = detector.finish_all().1;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].frame, found[0].frames), (3, 10));
+    }
+
+    #[test]
+    fn freeze_with_text_shrinking_over_it_is_still_a_freeze() {
+        let mut detector = PopDetector::new(W, H).with_freezes(6);
+        let mut frames: Vec<(RgbaFrame, f32)> = (0..3).map(|i| (moving(i), 16.)).collect();
+        for i in 0..10u32 {
+            // Pages alternate between a 16x8 and an 8x8 box; where the long one shrinks, the
+            // picture changes outside the short one.
+            let width = if i % 2 == 0 { 16 } else { 8 };
+            let mut held = moving(3);
+            for y in 0..8 {
+                for x in 0..width {
+                    let p = ((y * W + x) * 4) as usize;
+                    held.pixels[p..p + 3].copy_from_slice(&[(i * 25) as u8; 3]);
+                }
+            }
+            frames.push((held, width as f32));
+        }
+        frames.push((moving(20), 16.));
+        for (frame, width) in frames {
+            detector.ignore(&[[0., 0., width, 8.]]);
+            detector.push(frame);
+        }
+        let found = detector.finish_all().1;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].frame, found[0].frames), (3, 10));
+    }
+
+    #[test]
+    fn short_hold_and_motion_are_not_freezes() {
+        let mut frames: Vec<RgbaFrame> = (0..5).map(moving).collect();
+        frames.extend(std::iter::repeat_n(moving(5), 4));
+        frames.extend((6..12).map(moving));
+        assert_eq!(freezes(frames, 8), Vec::new());
+    }
+
+    #[test]
+    fn freeze_until_the_end_is_reported() {
+        let mut frames: Vec<RgbaFrame> = (0..3).map(moving).collect();
+        frames.extend(std::iter::repeat_n(moving(3), 9));
+        let found = freezes(frames, 8);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].frame, found[0].frames), (3, 9));
     }
 }

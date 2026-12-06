@@ -17,7 +17,7 @@
 use super::{
     CpuFrameRenderer, FFramesRenderBackend, FFramesRendererError, FrameRenderer, FrameReport,
     Previewer, RgbaFrame,
-    continuity::{PopDetector, PopKind},
+    continuity::{Freeze, PopDetector, PopKind},
     element_labels::{self, LabelledElement},
     fframes_logger::FFramesLoggerVariant,
     sheet,
@@ -237,9 +237,22 @@ pub struct InspectArgs {
     pub fail_on: FailOn,
     /// Also render every frame of the range small and report pops (warnings): parts of the
     /// picture that change in a single frame between still frames, like an element that
-    /// appears, vanishes or jumps in front of another one instead of moving there.
+    /// appears, vanishes or jumps in front of another one instead of moving there. Also
+    /// reports freezes (warnings): stretches in which most of the picture does not change,
+    /// like a clip that ran out and holds its last frame.
     #[arg(long)]
     pub pops: bool,
+    /// Also render the checked frames and report text (warnings) whose letters have less than
+    /// 3:1 WCAG contrast with the pixels around them, like white captions over a bright sky.
+    #[arg(long)]
+    pub contrast: bool,
+    /// Shortest freeze `--pops` reports.
+    #[arg(long, default_value = "3s")]
+    pub freeze: String,
+    /// A range in which the picture holds on purpose, so `--pops` reports no freeze inside it
+    /// (repeatable).
+    #[arg(long, value_name = "RANGE")]
+    pub allow_hold: Vec<String>,
 }
 
 /// A rectangle in the video's pixels.
@@ -1228,36 +1241,132 @@ struct Finding {
 #[derive(Serialize)]
 struct InspectResult {
     checked_frames: usize,
+    /// Frames rendered and measured with `--contrast`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contrast_checked_frames: Option<usize>,
     /// Frames rendered and compared with `--pops`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pop_scanned_frames: Option<usize>,
     findings: Vec<Finding>,
 }
 
+/// Largest width in pixels of the frames `inspect --contrast` measures.
+const CONTRAST_WIDTH: f64 = 1920.;
+
+/// Renders `frames` and reports text with too little contrast, see [`super::contrast`]. A text
+/// is one finding over all frames it is too faint in, with its worst ratio.
+fn scan_contrast<'a, 'm: 'a, V: Video>(
+    previewer: &mut Previewer<'a, 'm, V>,
+    renderer: &mut dyn FrameRenderer,
+    frames: &[usize],
+) -> CliResult<Vec<Finding>> {
+    use super::contrast::{MIN_RATIO, TextContrast, measure_text_contrast};
+    previewer.set_scale((CONTRAST_WIDTH / V::WIDTH as f64).min(1.));
+    let (width, _) = previewer.size();
+    let to_video = V::WIDTH as f32 / width as f32;
+    let timeline = previewer.timeline().clone();
+    // Per text: the frames it is too faint in and its worst measurement.
+    let mut faint: Vec<(Vec<usize>, usize, TextContrast)> = Vec::new();
+    previewer
+        .render_trees_each(frames, renderer, |frame, tree, pixels| {
+            for measured in measure_text_contrast(tree, &pixels) {
+                if measured.ratio >= MIN_RATIO {
+                    continue;
+                }
+                match faint.iter_mut().find(|(_, _, worst)| worst.text == measured.text) {
+                    Some((frames, worst_frame, worst)) => {
+                        frames.push(frame);
+                        if measured.ratio < worst.ratio {
+                            *worst_frame = frame;
+                            *worst = measured;
+                        }
+                    }
+                    None => faint.push((vec![frame], frame, measured)),
+                }
+            }
+            Ok(())
+        })
+        .map_err(err)?;
+
+    Ok(faint
+        .into_iter()
+        .map(|(frames, worst_frame, worst)| {
+            let (first, last) = (frames[0], frames[frames.len() - 1]);
+            let [x, y, w, h] = worst.bbox.map(|v| v * to_video);
+            let mut scenes: Vec<String> = Vec::new();
+            for &frame in &frames {
+                for scene in timeline.scenes_at(frame) {
+                    if !scenes.contains(&scene.name) {
+                        scenes.push(scene.name.clone());
+                    }
+                }
+            }
+            let (pad_x, pad_y) = (x.min(24.), y.min(24.));
+            Finding {
+                severity: Severity::Warning,
+                key: format!("contrast:{}", worst.text),
+                message: format!(
+                    "text \"{}\" has {:.1}:1 contrast with the picture around it at {:.2}s \
+                     (under {MIN_RATIO}:1; letters at luminance {:.2}, background {:.2}); give it \
+                     a box, an outline or a shadow, or move it; see `frame {worst_frame} --crop \
+                     {:.0},{:.0},{:.0},{:.0}`",
+                    worst.text,
+                    worst.ratio,
+                    timeline.frame_to_seconds(worst_frame),
+                    worst.text_luminance,
+                    worst.background_luminance,
+                    x - pad_x,
+                    y - pad_y,
+                    w + 2. * pad_x,
+                    h + 2. * pad_y,
+                ),
+                first_frame: first,
+                last_frame: last,
+                first_seconds: timeline.frame_to_seconds(first),
+                last_seconds: timeline.frame_to_seconds(last),
+                frames: frames.len(),
+                scenes,
+            }
+        })
+        .collect())
+}
+
 /// Width in pixels of the frames `inspect --pops` compares.
 const POP_SCAN_WIDTH: f64 = 480.;
 
-/// Renders every frame of `range` small and reports pops, see [`super::continuity`].
+/// Renders every frame of `range` small and reports pops and freezes of at least
+/// `freeze_frames` frames outside `holds`, see [`super::continuity`].
 fn scan_pops<'a, 'm: 'a, V: Video>(
     json: bool,
     previewer: &mut Previewer<'a, 'm, V>,
     renderer: &mut dyn FrameRenderer,
     range: std::ops::Range<usize>,
+    freeze_frames: usize,
+    holds: &[std::ops::Range<usize>],
 ) -> CliResult<Vec<Finding>> {
     previewer.set_scale((POP_SCAN_WIDTH / V::WIDTH as f64).min(1.));
     let (width, height) = previewer.size();
-    let mut detector = PopDetector::new(width, height);
+    let mut detector = PopDetector::new(width, height).with_freezes(freeze_frames);
     let progress = !json && std::io::stderr().is_terminal();
     let total = range.len();
     let frames: Vec<usize> = range.clone().collect();
     previewer
-        .render_each(&frames, renderer, |frame, pixels| {
+        .render_trees_each(&frames, renderer, |frame, tree, pixels| {
             if (pixels.width, pixels.height) != (width, height) {
                 return Err(FFramesRendererError::Custom(format!(
                     "the renderer returned a {}x{} frame instead of {width}x{height}",
                     pixels.width, pixels.height
                 )));
             }
+            // Text and the box or highlight around it change over a frozen picture.
+            let text: Vec<[f32; 4]> = super::contrast::text_boxes(tree, width, height)
+                .into_iter()
+                .map(|[x, y, w, h]| {
+                    let pad = h * 0.8;
+                    [x - pad, y - pad, w + 2. * pad, h + 2. * pad]
+                })
+                .collect();
+            detector.ignore(&text);
             detector.push(pixels);
             let i = frame - range.start;
             if progress && i.is_multiple_of(30) {
@@ -1272,8 +1381,9 @@ fn scan_pops<'a, 'm: 'a, V: Video>(
 
     // The same region popping again and again is one finding (a counter, a blinking light),
     // so that a single pop elsewhere stands out.
+    let (pops, freezes) = detector.finish_all();
     let mut groups: Vec<(crate::renderer::continuity::Pop, Vec<usize>)> = Vec::new();
-    for pop in detector.finish() {
+    for pop in pops {
         let overlapping = groups.iter_mut().find(|(group, _)| {
             group.kind == pop.kind
                 && pop.x < group.x + group.width
@@ -1300,7 +1410,21 @@ fn scan_pops<'a, 'm: 'a, V: Video>(
 
     let to_video = V::WIDTH as f32 / width as f32;
     let timeline = previewer.timeline();
-    Ok(groups
+    let freeze_findings = freezes
+        .into_iter()
+        .map(|freeze| Freeze {
+            frame: range.start + freeze.frame,
+            ..freeze
+        })
+        .filter(|freeze| {
+            let last = freeze.frame + freeze.frames - 1;
+            !holds
+                .iter()
+                .any(|hold| hold.contains(&freeze.frame) && hold.contains(&last))
+        })
+        .map(|freeze| freeze_finding(timeline, &freeze))
+        .collect::<Vec<_>>();
+    let pop_findings = groups
         .into_iter()
         .map(|(pop, frames)| {
             let frames: Vec<usize> = frames.into_iter().map(|f| range.start + f).collect();
@@ -1355,8 +1479,42 @@ fn scan_pops<'a, 'm: 'a, V: Video>(
                 frames: frames.len(),
                 scenes,
             }
-        })
-        .collect())
+        });
+    Ok(pop_findings.chain(freeze_findings).collect())
+}
+
+fn freeze_finding(timeline: &crate::time_spec::TimelineIndex, freeze: &Freeze) -> Finding {
+    let last = freeze.frame + freeze.frames - 1;
+    let (first_seconds, last_seconds) = (
+        timeline.frame_to_seconds(freeze.frame),
+        timeline.frame_to_seconds(last),
+    );
+    let seconds = freeze.frames as f32 / timeline.fps as f32;
+    let mut scenes: Vec<String> = Vec::new();
+    for frame in freeze.frame..=last {
+        for scene in timeline.scenes_at(frame) {
+            if !scenes.contains(&scene.name) {
+                scenes.push(scene.name.clone());
+            }
+        }
+    }
+    Finding {
+        severity: Severity::Warning,
+        key: format!("freeze:{}", freeze.frame),
+        message: format!(
+            "freeze from {first_seconds:.2}s for {seconds:.2}s: the picture does not change apart \
+             from text, like a clip that ran out or a bad trim; allow an intended hold with \
+             `--allow-hold {:.2}s..{:.2}s`",
+            first_seconds,
+            timeline.frame_to_seconds(last + 1)
+        ),
+        first_frame: freeze.frame,
+        last_frame: last,
+        first_seconds,
+        last_seconds,
+        frames: freeze.frames,
+        scenes,
+    }
 }
 
 fn inspect<'a, 'm: 'a, V: Video>(
@@ -1425,8 +1583,31 @@ fn inspect<'a, 'm: 'a, V: Video>(
             Ok(())
         })
         .map_err(err)?;
+    let contrast_checked_frames = if args.contrast {
+        findings.extend(scan_contrast(previewer, renderer, &frames)?);
+        Some(frames.len())
+    } else {
+        None
+    };
     let pop_scanned_frames = if args.pops {
-        findings.extend(scan_pops(json, previewer, renderer, range.clone())?);
+        let freeze_frames = timeline
+            .resolve_range(&format!("0..{}", args.freeze))
+            .map_err(err)?
+            .end
+            .max(2);
+        let holds = args
+            .allow_hold
+            .iter()
+            .map(|hold| timeline.resolve_range(hold).map_err(err))
+            .collect::<CliResult<Vec<_>>>()?;
+        findings.extend(scan_pops(
+            json,
+            previewer,
+            renderer,
+            range.clone(),
+            freeze_frames,
+            &holds,
+        )?);
         Some(range.len())
     } else {
         None
@@ -1445,11 +1626,15 @@ fn inspect<'a, 'm: 'a, V: Video>(
 
     let result = InspectResult {
         checked_frames: frames.len(),
+        contrast_checked_frames,
         pop_scanned_frames,
         findings,
     };
     print(json, &result, || {
         let mut text = format!("checked {} frames", result.checked_frames);
+        if let Some(measured) = result.contrast_checked_frames {
+            let _ = write!(text, ", measured text contrast in {measured}");
+        }
         if let Some(scanned) = result.pop_scanned_frames {
             let _ = write!(text, ", compared {scanned} frames for pops");
         }

@@ -590,6 +590,33 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         )
     }
 
+    /// [`Self::render_each`] that also gives `each` the converted tree the pixels come from.
+    pub fn render_trees_each(
+        &mut self,
+        frames: &[usize],
+        renderer: &mut dyn FrameRenderer,
+        mut each: impl FnMut(usize, &usvgr::Tree, RgbaFrame) -> FFramesRendererResult<()>,
+    ) -> FFramesRendererResult<()> {
+        self.configure_renderer_cache(renderer);
+        let (width, height) = self.size();
+        let batch = Batch {
+            fast_shapes: renderer.fast_shapes(),
+            inspect: false,
+            threads: convert_threads(),
+            schedule: Schedule::Ahead,
+        };
+        self.convert_each(
+            frames,
+            batch,
+            |tree| tree,
+            |frame, tree, _| {
+                let tree = tree?;
+                let pixels = renderer.render_tree(&tree, TVideo::BACKGROUND_COLOR, width, height)?;
+                each(frame, &tree, pixels)
+            },
+        )
+    }
+
     /// [`Self::render_inspected`] for several frames, on several threads like
     /// [`Self::render_each`]. `each` gets the frames in the order of `frames`.
     pub fn render_inspected_each(

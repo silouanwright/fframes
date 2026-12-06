@@ -232,7 +232,16 @@ Before showing a finished video, run `F inspect --pops`: it renders every frame 
 warns about pops, parts of the picture that change in one frame between still frames, like an
 element that appears, vanishes or jumps in front of another one instead of moving there. Each
 warning gives the `frame ... --crop ...` command to look at it; repeats of the same region
-(counters, blinking lights) are grouped into one warning.
+(counters, blinking lights) are grouped into one warning. The same pass warns about freezes:
+3 seconds or more (`--freeze 2s` to change it) in which the picture does not change apart
+from text, like a clip that ran out and holds its last frame under animated captions. A still
+title card or slide is reported too; allow an intended hold with `--allow-hold Outro` or
+`--allow-hold 4s..9s`.
+
+When the video has text over footage or images, add `--contrast`: it renders the checked frames
+and warns about text whose letters have less than 3:1 WCAG contrast with the pixels around them
+(the worst tenth of them), like white captions over a bright sky. A box, outline or shadow
+around the letters counts in their favour.
 
 Rules:
 - Look at the PNGs before saying anything looks good.
@@ -255,7 +264,7 @@ times with commas.
 | command | use it to |
 | --- | --- |
 | `timeline` | see scenes, durations, audio tracks and their mix settings |
-| `inspect [RANGE] [--every 0.1s \| --all-frames] [--fail-on warning] [--pops]` | find problems without rendering pixels; `--pops` also finds elements that pop in or out |
+| `inspect [RANGE] [--every 0.1s \| --all-frames] [--fail-on warning] [--pops] [--contrast]` | find problems without rendering pixels; `--pops` also finds elements that pop in or out and frozen stretches, `--contrast` text too faint against the picture |
 | `strip [RANGE \| TIMES] -n N [--columns 4] [--width 480] [--crop x,y,w,h]` | review flow and motion in one image |
 | `frame TIMES [-o dir] [--svg] [--crop x,y,w,h] [--zoom N] [--ids]` | full-size PNGs (and the laid-out SVG) of chosen frames, sharp crops, labelled elements |
 | `onion RANGE -n N` | see a movement's trajectory and easing |
