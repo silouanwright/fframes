@@ -186,7 +186,8 @@ impl<TBackend: SkiaBackend> SkiaFFramesRenderer<'_, TBackend> {
             &mut native_ctx.render_cache,
         );
         let _queue = crate::lock_queue(native_ctx.queue_lock.as_ref());
-        native_ctx.gpu_context.flush_and_submit();
+        // skia-safe 0.156 reports a failed flush; a failed one was ignored before as well.
+        let _ = native_ctx.gpu_context.flush_and_submit();
 
         Ok(frame_index < fframes_ctx.runtime.timeline.duration_in_frames - 1)
     }
